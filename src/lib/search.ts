@@ -58,6 +58,8 @@ const TARGET_RESULT_LOCALE_BY_BASE_NAME = new Map([
 
 // Channels requested from the backend. "ask" is Apple's GenAI answer.
 const INCLUDED_RESPONSES = ["quickSearch", "search", "ask"]
+// Fallback when the ask channel is blocked (403): search results only.
+const INCLUDED_SEARCH_ONLY = ["quickSearch", "search"]
 
 type JsonRecord = Record<string, unknown>
 
@@ -78,7 +80,24 @@ export async function searchAppleDeveloperDocs(query: string): Promise<SearchRes
 }
 
 async function queryAppleDeveloperDocsViaService(query: string): Promise<ReconstructedAnswers> {
-  const response = await fetch(APPLE_SEARCH_SERVICE_URL, {
+  let response = await postQuery(query, INCLUDED_RESPONSES)
+
+  // Apple's own client falls back to search-only when the AI answer channel is
+  // gated (403), so mirror that instead of surfacing an error.
+  if (response.status === 403) {
+    response = await postQuery(query, INCLUDED_SEARCH_ONLY)
+  }
+
+  if (!response.ok) {
+    throw new Error(`Search request failed: ${response.status}`)
+  }
+
+  const rawText = await response.text()
+  return parseQueryStream(rawText)
+}
+
+function postQuery(query: string, includedResponses: string[]): Promise<Response> {
+  return fetch(APPLE_SEARCH_SERVICE_URL, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -91,16 +110,9 @@ async function queryAppleDeveloperDocsViaService(query: string): Promise<Reconst
     body: JSON.stringify({
       text: query,
       targetResultLocale: resolveTargetResultLocale(),
-      includedResponses: INCLUDED_RESPONSES,
+      includedResponses,
     }),
   })
-
-  if (!response.ok) {
-    throw new Error(`Search request failed: ${response.status}`)
-  }
-
-  const rawText = await response.text()
-  return parseQueryStream(rawText)
 }
 
 function parseQueryStream(rawText: string): ReconstructedAnswers {

@@ -256,6 +256,48 @@ describe("searchAppleDeveloperDocs", () => {
     })
   })
 
+  it("degrades to results-only when the ask channel is gated (403)", async () => {
+    const resultsOnlyStream = [
+      {
+        kind: "quickSearch",
+        response: {
+          results: [
+            {
+              metadata: {
+                title: "SchemaMigrationPlan",
+                permalink:
+                  "https://developer.apple.com/documentation/swiftdata/schemamigrationplan",
+                description: "An interface for describing the evolution of a schema.",
+                hierarchy: "SwiftData > SchemaMigrationPlan",
+                kind: "symbol",
+              },
+              origin: "documentation",
+            },
+          ],
+        },
+      },
+      { kind: "quickSearchFinished" },
+    ]
+
+    global.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response("", { status: 403, headers: { "Content-Type": "text/plain" } }),
+      )
+      .mockResolvedValueOnce(jsonlResponse(resultsOnlyStream))
+
+    const result = await searchAppleDeveloperDocs("SchemaMigrationPlan")
+
+    expect(global.fetch).toHaveBeenCalledTimes(2)
+    const [, secondInit] = vi.mocked(global.fetch).mock.calls[1] ?? []
+    expect(JSON.parse(String(secondInit?.body))).toEqual(
+      expect.objectContaining({ includedResponses: ["quickSearch", "search"] }),
+    )
+    expect(result.answer).toBeUndefined()
+    expect(result.results).toHaveLength(1)
+    expect(result.results[0]?.title).toBe("SchemaMigrationPlan")
+  })
+
   it("throws a clear error when Apple's backend returns a non-2xx status", async () => {
     global.fetch = vi.fn().mockResolvedValue(
       new Response("", {
