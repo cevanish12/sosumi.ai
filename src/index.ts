@@ -22,7 +22,7 @@ import {
 } from "./lib/hig"
 import { createMcpServer, MCP_SERVER_INFO } from "./lib/mcp"
 import { fetchJSONData, renderFromJSON } from "./lib/reference"
-import { searchAppleDeveloperDocs } from "./lib/search"
+import { type AnswerSection, searchAppleDeveloperDocs } from "./lib/search"
 import {
   createSkillIndex,
   loadSkill,
@@ -285,6 +285,16 @@ app.get("/search", async (c) => {
     })
   }
 
+  const answerText = searchResponse.answer ? formatSearchAnswer(searchResponse.answer) : null
+
+  // The AI answer IS the useful output — return it directly for text consumers
+  if (answerText) {
+    return c.text(answerText, 200, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "public, max-age=300, s-maxage=600",
+    })
+  }
+
   if (searchResponse.results.length === 0) {
     return c.text(`No results found for "${query}"`, 200, {
       "Content-Type": "text/plain; charset=utf-8",
@@ -292,20 +302,40 @@ app.get("/search", async (c) => {
     })
   }
 
+  const topResults = searchResponse.results.slice(0, 10)
   const summary =
-    `Found ${searchResponse.results.length} result(s) for "${query}":\n\n` +
-    searchResponse.results
+    `No AI answer available for "${query}". Top results:\n\n` +
+    topResults
       .map(
         (result, index) =>
           `${index + 1}. ${result.title}\n   ${result.url}\n   ${result.description || "No description"}`,
       )
-      .join("\n\n")
+      .join("\n\n") +
+    (searchResponse.results.length > 10
+      ? `\n\n...and ${searchResponse.results.length - 10} more (use --json for the full list)`
+      : "")
 
   return c.text(summary, 200, {
     "Content-Type": "text/plain; charset=utf-8",
     "Cache-Control": "public, max-age=300, s-maxage=600",
   })
 })
+
+function formatSearchAnswer(answer: AnswerSection[]): string {
+  return answer
+    .map((section) => {
+      const heading = section.title ? `${section.title}\n` : ""
+      const body = section.paragraphs.map((paragraph) => paragraph.body).join("\n\n")
+      const sources = section.paragraphs
+        .flatMap((paragraph) => paragraph.sources)
+        .map((source) => `- ${source.title}: ${source.url}`)
+
+      return [heading, body, ...(sources.length > 0 ? [`Sources:\n${sources.join("\n")}`] : [])]
+        .filter(Boolean)
+        .join("\n\n")
+    })
+    .join("\n\n")
+}
 
 app.get("/documentation/*", async (c) => {
   const path = c.req.path

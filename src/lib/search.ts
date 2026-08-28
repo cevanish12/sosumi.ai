@@ -9,20 +9,39 @@ export interface SearchResult {
   type: string // 'documentation' | 'general' etc.
 }
 
+export interface AnswerSource {
+  title: string
+  url: string
+}
+
+export interface AnswerParagraph {
+  body: string
+  sources: AnswerSource[]
+}
+
+export interface AnswerSection {
+  title?: string
+  paragraphs: AnswerParagraph[]
+}
+
 export interface SearchResponse {
   query: string
   results: SearchResult[]
+  answer?: AnswerSection[]
 }
 
 // Apple's current search backend, discovered from
-// https://developer.apple.com/search/scripts/search.js (May 2026)
+// https://developer.apple.com/search/scripts/search.js (July 2026).
 //
 // Historical context:
 //   - The legacy /search/ HTML scraper broke when Apple switched to a JS-rendered SPA
 //   - PR #54 upstream (NSHipster/sosumi.ai) targeted /search/services/search.php with
 //     NDJSON-style streamed events; that endpoint is now also gone (404)
-//   - The current backend is a plain JSON POST API on Apple's MSC infrastructure
-const APPLE_SEARCH_SERVICE_URL = "https://devintserv.msc.sbz.apple.com/api/v1/search"
+//   - The previous /api/v1/search backend (May 2026) is also gone (404)
+//   - The current backend is a JSONL-streaming POST API on Apple's MSC infrastructure.
+//     The "ask" channel carries Apple's GenAI answer as incremental diffs over a JSON
+//     buffer (removeLast chars, then append); "search"/"quickSearch" carry results.
+const APPLE_SEARCH_SERVICE_URL = "https://devintserv.msc.sbz.apple.com/api/v1/query"
 const DEFAULT_TARGET_RESULT_LOCALE = "en"
 const TARGET_RESULT_LOCALE_BY_BASE_NAME = new Map([
   ["en", "en"],
@@ -37,19 +56,33 @@ const TARGET_RESULT_LOCALE_BY_BASE_NAME = new Map([
   ["it-IT", "it-IT"],
 ])
 
+// Channels requested from the backend. "ask" is Apple's GenAI answer.
+const INCLUDED_RESPONSES = ["quickSearch", "search", "ask"]
+
 type JsonRecord = Record<string, unknown>
 
-export async function searchAppleDeveloperDocs(query: string): Promise<SearchResponse> {
-  const results = await searchAppleDeveloperDocsViaService(query)
-  return { query, results }
+interface StreamEvent {
+  kind: string
+  response?: unknown
+  diff?: { append?: string; removeLast?: number }
 }
 
-async function searchAppleDeveloperDocsViaService(query: string): Promise<SearchResult[]> {
+interface ReconstructedAnswers {
+  rawResults: unknown[]
+  answer: AnswerSection[] | undefined
+}
+
+export async function searchAppleDeveloperDocs(query: string): Promise<SearchResponse> {
+  const { rawResults, answer } = await queryAppleDeveloperDocsViaService(query)
+  return { query, results: extractSearchResults(rawResults), answer }
+}
+
+async function queryAppleDeveloperDocsViaService(query: string): Promise<ReconstructedAnswers> {
   const response = await fetch(APPLE_SEARCH_SERVICE_URL, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Accept: "application/json",
+      Accept: "application/jsonl",
       // The MSC backend requires a browser-style Origin/Referer pair to accept the request.
       Origin: "https://developer.apple.com",
       Referer: "https://developer.apple.com/search/",
@@ -58,6 +91,7 @@ async function searchAppleDeveloperDocsViaService(query: string): Promise<Search
     body: JSON.stringify({
       text: query,
       targetResultLocale: resolveTargetResultLocale(),
+      includedResponses: INCLUDED_RESPONSES,
     }),
   })
 
@@ -65,18 +99,131 @@ async function searchAppleDeveloperDocsViaService(query: string): Promise<Search
     throw new Error(`Search request failed: ${response.status}`)
   }
 
-  const data = await readSearchResponseJson(response)
-  const rawResults = Array.isArray(data.results) ? (data.results as unknown[]) : []
-  return extractSearchResults(rawResults)
+  const rawText = await response.text()
+  return parseQueryStream(rawText)
 }
 
-async function readSearchResponseJson(response: Response): Promise<JsonRecord> {
-  try {
-    const data = await response.json()
-    return isJsonRecord(data) ? data : {}
-  } catch {
-    throw new Error("Search response was not valid JSON")
+function parseQueryStream(rawText: string): ReconstructedAnswers {
+  const events = splitJsonl(rawText)
+  const quickSearchItems: unknown[] = []
+  const searchItems: unknown[] = []
+  let searchBuffer = ""
+  let answerBuffer = ""
+  let sawAsk = false
+
+  for (const event of events) {
+    switch (event.kind) {
+      case "quickSearch": {
+        const response = asJsonRecord(event.response)
+        const results = response?.results
+        if (Array.isArray(results)) quickSearchItems.push(...results)
+        break
+      }
+      case "search": {
+        searchBuffer = applyDiff(searchBuffer, event.diff)
+        const parsed = tryParseJson(searchBuffer)
+        const results = parsed?.results
+        if (Array.isArray(results)) searchItems.push(...results)
+        break
+      }
+      case "ask": {
+        if (typeof event.response === "string") {
+          // e.g. "askFailed" — no answer; leave buffer untouched
+          break
+        }
+        sawAsk = true
+        if (event.diff) {
+          answerBuffer = applyDiff(answerBuffer, event.diff)
+        } else if (event.response) {
+          // Occasionally the backend delivers the full payload in one event
+          answerBuffer = JSON.stringify(event.response)
+        }
+        break
+      }
+      default:
+        break
+    }
   }
+
+  const rawResults = searchItems.length > 0 ? searchItems : quickSearchItems
+  let answer: AnswerSection[] | undefined
+  if (sawAsk) {
+    const parsedAnswer = tryParseJson(answerBuffer)
+    const sections = parsedAnswer?.sections
+    if (Array.isArray(sections) && sections.length > 0) {
+      answer = extractAnswerSections(sections)
+    }
+  }
+
+  return { rawResults, answer }
+}
+
+function splitJsonl(rawText: string): StreamEvent[] {
+  const events: StreamEvent[] = []
+  for (const line of rawText.split("\n")) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const parsed = tryParseJson(trimmed)
+    if (parsed && typeof parsed.kind === "string") {
+      events.push({ kind: parsed.kind, response: parsed.response, diff: parsed.diff })
+    }
+  }
+  if (rawText.trim().length > 0 && events.length === 0) {
+    throw new Error("Search response was not valid JSONL")
+  }
+  return events
+}
+
+function applyDiff(
+  buffer: string,
+  diff: { append?: string; removeLast?: number } | undefined,
+): string {
+  if (!diff) return buffer
+  const removeLast = typeof diff.removeLast === "number" ? diff.removeLast : 0
+  if (removeLast > 0) {
+    buffer = buffer.slice(0, Math.max(0, buffer.length - removeLast))
+  }
+  return buffer + (diff.append ?? "")
+}
+
+function tryParseJson(text: string): JsonRecord | null {
+  if (!text) return null
+  try {
+    const parsed = JSON.parse(text)
+    return isJsonRecord(parsed) ? parsed : null
+  } catch {
+    // Partial streamed JSON mid-diff; ignore until complete
+    return null
+  }
+}
+
+function extractAnswerSections(sections: unknown[]): AnswerSection[] {
+  return sections.flatMap((section) => {
+    const record = asJsonRecord(section)
+    if (!record) return []
+
+    const title = optionalString(record.title)
+    const paragraphs = Array.isArray(record.paragraphs)
+      ? record.paragraphs.flatMap((paragraph) => {
+          const body = optionalString(asJsonRecord(paragraph)?.body)
+          if (!body) return []
+          const sources: AnswerSource[] = Array.isArray(asJsonRecord(paragraph)?.sources)
+            ? (asJsonRecord(paragraph)?.sources as unknown[]).flatMap((source) => {
+                const metadata = asJsonRecord(asJsonRecord(source)?.metadata)
+                const sourceTitle = optionalString(metadata?.title)
+                const sourceUrl =
+                  optionalString(metadata?.permalink) ?? optionalString(metadata?.sourceURL)
+                if (!sourceTitle || !sourceUrl) return []
+                return [{ title: decodeHtmlEntities(sourceTitle), url: sourceUrl }]
+              })
+            : []
+          return sources.length > 0 ? [{ body: decodeHtmlEntities(body), sources }] : []
+        })
+      : []
+
+    if (paragraphs.length === 0) return []
+    return [{ title: title ? decodeHtmlEntities(title) : undefined, paragraphs }]
+  })
 }
 
 function extractSearchResults(items: unknown[]): SearchResult[] {
@@ -91,82 +238,93 @@ function normalizeSearchResult(item: unknown): SearchResult | null {
     return null
   }
 
+  // Search-channel items arrive wrapped: { excerpt, value: { metadata, origin } }
+  const candidate = isJsonRecord(item.value) ? item.value : item
+
+  // Current backend shape: metadata is a top-level field on the item,
+  // with "origin" describing the source (documentation/developer/devsite/...).
+  const metadata = isJsonRecord(candidate.metadata) ? candidate.metadata : null
+  if (metadata) {
+    return normalizeMetadataResult(metadata, candidate.origin)
+  }
+
+  // Legacy shape(s) retained for robustness: { documentation: { metadata } } etc.
   const documentation = extractMetadataRecord(item.documentation)
   if (documentation) {
-    const title = stringValue(documentation.title)
-    const url = stringValue(documentation.permalink)
-    if (!title || !url) {
-      return null
-    }
-
-    return {
-      title,
-      url,
-      description: stringValue(documentation.description) ?? "",
-      breadcrumbs: splitHierarchy(stringValue(documentation.hierarchy)),
-      tags: compactStrings([stringValue(documentation.kind)]),
-      type: "documentation",
-    }
+    return normalizeMetadataResult(documentation, "documentation")
   }
 
   const developer = extractMetadataRecord(item.developer)
   if (developer) {
-    const title = firstString(developer.titles)
-    const url = firstString(developer.permalinks)
-    if (!title || !url) {
-      return null
-    }
-
-    return {
-      title,
-      url,
-      description: firstString(developer.descriptions) ?? "",
-      breadcrumbs: compactStrings([firstString(developer.projectNames)]),
-      tags: compactStrings([
-        firstString(developer.itemTypes),
-        firstString(developer.deliveryLanguageCodes),
-      ]),
-      type: (firstString(developer.itemTypes) ?? "developer").toLowerCase(),
-    }
+    return normalizeMetadataResult(developer, "developer")
   }
 
   const devsite = extractMetadataRecord(item.devsite)
   if (devsite) {
-    const title = stringValue(devsite.title)
-    const url = stringValue(devsite.sourceURL)
-    if (!title || !url) {
-      return null
-    }
-
-    return {
-      title,
-      url,
-      description: stringValue(devsite.description) ?? "",
-      breadcrumbs: [],
-      tags: [],
-      type: "general",
-    }
+    return normalizeMetadataResult(devsite, "devsite")
   }
 
   const swiftdocs = extractMetadataRecord(item.swiftdocs)
   if (swiftdocs) {
-    const title = stringValue(swiftdocs.title)
-    const url = stringValue(swiftdocs.sourceURL)
-    if (!title || !url) {
-      return null
-    }
-
-    return {
-      title,
-      url,
-      description: stringValue(swiftdocs.description) ?? "",
-      breadcrumbs: [],
-      tags: [],
-      type: "general",
-    }
+    return normalizeMetadataResult(swiftdocs, "swiftdocs")
   }
 
   return null
+}
+
+function normalizeMetadataResult(metadata: JsonRecord, origin: unknown): SearchResult | null {
+  const title = stringValue(metadata.title) ?? firstString(metadata.titles)
+  const url =
+    stringValue(metadata.permalink) ??
+    firstString(metadata.permalinks) ??
+    stringValue(metadata.sourceURL)
+  if (!title || !url) {
+    return null
+  }
+
+  const hierarchy = splitHierarchy(stringValue(metadata.hierarchy))
+  const projectNames = compactStrings([firstString(metadata.projectNames)])
+  const breadcrumbs = hierarchy.length > 0 ? hierarchy : projectNames
+
+  const itemTypes = asStringArray(metadata.itemTypes)
+  const tags = compactStrings([
+    stringValue(metadata.kind) ?? undefined,
+    ...itemTypes.slice(0, 2),
+    firstString(metadata.deliveryLanguageCodes) ?? undefined,
+  ])
+
+  return {
+    title: decodeHtmlEntities(title),
+    url,
+    description: decodeHtmlEntities(
+      stringValue(metadata.description) ?? firstString(metadata.descriptions) ?? "",
+    ),
+    breadcrumbs,
+    tags,
+    type: resolveResultType(origin, itemTypes, stringValue(metadata.kind)),
+  }
+}
+
+function resolveResultType(origin: unknown, itemTypes: string[], kind: string | null): string {
+  if (itemTypes.length > 0) {
+    return itemTypes[0].toLowerCase()
+  }
+  if (kind) {
+    return "documentation"
+  }
+  switch (origin) {
+    case "documentation":
+      return "documentation"
+    case "developer":
+    case "developerWWDC":
+      return "developer"
+    case "devsite":
+    case "swiftdocs":
+    case "general":
+      return "general"
+    default:
+      return "general"
+  }
 }
 
 function extractMetadataRecord(container: unknown): JsonRecord | null {
@@ -182,8 +340,21 @@ function isJsonRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null
 }
 
+function asJsonRecord(value: unknown): JsonRecord | null {
+  return isJsonRecord(value) ? value : null
+}
+
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  return value.filter((item): item is string => typeof item === "string")
+}
+
 function stringValue(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null
+}
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined
 }
 
 function firstString(value: unknown): string | null {
@@ -206,7 +377,7 @@ function splitHierarchy(hierarchy: string | null): string[] {
     .filter(Boolean)
 }
 
-function compactStrings(values: Array<string | null>): string[] {
+function compactStrings(values: Array<string | undefined>): string[] {
   return values.filter((value): value is string => Boolean(value))
 }
 
@@ -235,4 +406,36 @@ function resolveTargetResultLocale(): string {
   } catch {
     return DEFAULT_TARGET_RESULT_LOCALE
   }
+}
+
+// Apple's answer bodies come HTML-escaped (e.g. &#x27; for apostrophes).
+// Decode numeric + named entities so the output is clean text for models.
+function decodeHtmlEntities(input: string): string {
+  return input.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z]+);/g, (_, entity: string) => {
+    if (entity[0] === "#") {
+      const isHex = entity[1]?.toLowerCase() === "x"
+      const codePoint = Number.parseInt(entity.slice(isHex ? 2 : 1), isHex ? 16 : 10)
+      if (Number.isFinite(codePoint) && codePoint > 0) {
+        return String.fromCodePoint(codePoint)
+      }
+      return ""
+    }
+
+    switch (entity) {
+      case "amp":
+        return "&"
+      case "lt":
+        return "<"
+      case "gt":
+        return ">"
+      case "quot":
+        return '"'
+      case "apos":
+        return "'"
+      case "nbsp":
+        return " "
+      default:
+        return `&${entity};`
+    }
+  })
 }

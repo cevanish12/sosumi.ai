@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { searchAppleDeveloperDocs } from "../src/lib/search"
 
-const SEARCH_URL = "https://devintserv.msc.sbz.apple.com/api/v1/search"
+const QUERY_URL = "https://devintserv.msc.sbz.apple.com/api/v1/query"
+
+function jsonlResponse(events: unknown[]): Response {
+  const body = events.map((event) => JSON.stringify(event)).join("\n")
+  return new Response(body, {
+    status: 200,
+    headers: { "Content-Type": "application/jsonl" },
+  })
+}
 
 describe("searchAppleDeveloperDocs", () => {
   const originalFetch = global.fetch
@@ -15,72 +23,20 @@ describe("searchAppleDeveloperDocs", () => {
     global.fetch = originalFetch
   })
 
-  it("parses the JSON response from Apple's MSC search backend", async () => {
-    const payload = {
-      results: [
-        {
-          documentation: {
-            metadata: {
-              title: "SchemaMigrationPlan",
-              permalink: "https://developer.apple.com/documentation/swiftdata/schemamigrationplan",
-              description:
-                "An interface for describing the evolution of a schema and how to migrate between specific versions.",
-              hierarchy: "SwiftData > SchemaMigrationPlan",
-              kind: "symbol",
-            },
-          },
-        },
-        {
-          developer: {
-            metadata: {
-              titles: ["Model your schema with SwiftData"],
-              permalinks: ["https://developer.apple.com/videos/play/wwdc2023/10195"],
-              descriptions: ["Learn how to use schema macros and migration plans with SwiftData."],
-              projectNames: ["WWDC23"],
-              itemTypes: ["Video"],
-              deliveryLanguageCodes: ["eng"],
-            },
-          },
-        },
-        {
-          devsite: {
-            metadata: {
-              title: "Get Started - SwiftUI",
-              sourceURL: "https://developer.apple.com/swiftui/get-started/",
-              description: "SwiftUI provides everything you need to begin designing.",
-            },
-          },
-        },
-        {
-          swiftdocs: {
-            metadata: {
-              title: "Swift.org - The Swift Programming Language",
-              sourceURL: "https://www.swift.org/documentation/",
-              description: "Documentation for the Swift programming language.",
-            },
-          },
-        },
-      ],
-    }
+  it("POSTs to Apple's JSONL query backend with the ask channel enabled", async () => {
+    global.fetch = vi.fn().mockResolvedValue(jsonlResponse([]))
 
-    global.fetch = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify(payload), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
-    )
-
-    const result = await searchAppleDeveloperDocs("SchemaMigrationPlan")
+    await searchAppleDeveloperDocs("SchemaMigrationPlan")
 
     expect(global.fetch).toHaveBeenCalledTimes(1)
     const [requestUrl, requestInit] = vi.mocked(global.fetch).mock.calls[0] ?? []
-    expect(requestUrl).toBe(SEARCH_URL)
+    expect(requestUrl).toBe(QUERY_URL)
     expect(requestInit).toEqual(
       expect.objectContaining({
         method: "POST",
         headers: expect.objectContaining({
           "Content-Type": "application/json",
-          Accept: "application/json",
+          Accept: "application/jsonl",
           Origin: "https://developer.apple.com",
           Referer: "https://developer.apple.com/search/",
           "User-Agent": expect.stringMatching(/AppleWebKit/),
@@ -90,46 +46,130 @@ describe("searchAppleDeveloperDocs", () => {
     expect(JSON.parse(String(requestInit?.body))).toEqual({
       text: "SchemaMigrationPlan",
       targetResultLocale: expect.any(String),
+      includedResponses: ["quickSearch", "search", "ask"],
     })
+  })
 
-    expect(result).toEqual({
-      query: "SchemaMigrationPlan",
-      results: [
-        {
-          title: "SchemaMigrationPlan",
-          url: "https://developer.apple.com/documentation/swiftdata/schemamigrationplan",
-          description:
-            "An interface for describing the evolution of a schema and how to migrate between specific versions.",
-          breadcrumbs: ["SwiftData", "SchemaMigrationPlan"],
-          tags: ["symbol"],
-          type: "documentation",
+  it("parses quickSearch results and the AI answer from the streamed JSONL response", async () => {
+    const answerEvent = {
+      kind: "ask",
+      diff: {
+        append:
+          '{"paragraphs":[{"body":"SchemaMigrationPlan describes schema evolution.","sources":[{"metadata":{"title":"SchemaMigrationPlan","permalink":"https://developer.apple.com/documentation/swiftdata/schemamigrationplan"},"origin":"documentation"}]}],"title":"Understand SchemaMigrationPlan"}]}',
+        removeLast: 2,
+      },
+    }
+    const events = [
+      {
+        kind: "quickSearch",
+        response: {
+          results: [
+            {
+              metadata: {
+                title: "SchemaMigrationPlan",
+                permalink:
+                  "https://developer.apple.com/documentation/swiftdata/schemamigrationplan",
+                description:
+                  "An interface for describing the evolution of a schema and how to migrate between specific versions.",
+                hierarchy: "SwiftData > SchemaMigrationPlan",
+                kind: "symbol",
+              },
+              origin: "documentation",
+            },
+          ],
         },
-        {
+      },
+      { kind: "quickSearchFinished" },
+      { kind: "ask", diff: { append: '{"sections":[]}', removeLast: 0 } },
+      answerEvent,
+      { kind: "askFinished" },
+    ]
+
+    global.fetch = vi.fn().mockResolvedValue(jsonlResponse(events))
+
+    const result = await searchAppleDeveloperDocs("SchemaMigrationPlan")
+
+    expect(result.results).toEqual([
+      {
+        title: "SchemaMigrationPlan",
+        url: "https://developer.apple.com/documentation/swiftdata/schemamigrationplan",
+        description:
+          "An interface for describing the evolution of a schema and how to migrate between specific versions.",
+        breadcrumbs: ["SwiftData", "SchemaMigrationPlan"],
+        tags: ["symbol"],
+        type: "documentation",
+      },
+    ])
+    expect(result.answer).toEqual([
+      {
+        title: "Understand SchemaMigrationPlan",
+        paragraphs: [
+          {
+            body: "SchemaMigrationPlan describes schema evolution.",
+            sources: [
+              {
+                title: "SchemaMigrationPlan",
+                url: "https://developer.apple.com/documentation/swiftdata/schemamigrationplan",
+              },
+            ],
+          },
+        ],
+      },
+    ])
+  })
+
+  it("replays search-channel diffs and unwraps value-wrapped result items", async () => {
+    const item = {
+      excerpt: "",
+      value: {
+        metadata: {
           title: "Model your schema with SwiftData",
-          url: "https://developer.apple.com/videos/play/wwdc2023/10195",
-          description: "Learn how to use schema macros and migration plans with SwiftData.",
-          breadcrumbs: ["WWDC23"],
-          tags: ["Video", "eng"],
-          type: "video",
+          permalinks: ["https://developer.apple.com/videos/play/wwdc2023/10195"],
+          descriptions: ["Learn how to use schema macros and migration plans with SwiftData."],
+          projectNames: ["WWDC23"],
+          itemTypes: ["Video"],
+          deliveryLanguageCodes: ["eng"],
         },
-        {
-          title: "Get Started - SwiftUI",
-          url: "https://developer.apple.com/swiftui/get-started/",
-          description: "SwiftUI provides everything you need to begin designing.",
-          breadcrumbs: [],
-          tags: [],
-          type: "general",
-        },
-        {
-          title: "Swift.org - The Swift Programming Language",
-          url: "https://www.swift.org/documentation/",
-          description: "Documentation for the Swift programming language.",
-          breadcrumbs: [],
-          tags: [],
-          type: "general",
-        },
-      ],
-    })
+        origin: "developerWWDC",
+      },
+    }
+    const events = [
+      { kind: "quickSearch", response: { results: [] } },
+      { kind: "search", diff: { append: '{"results":[]}', removeLast: 0 } },
+      // Real protocol: trim "]}" from the seed buffer, then append items + "]}""
+      { kind: "search", diff: { append: `${JSON.stringify(item)}]}`, removeLast: 2 } },
+      { kind: "searchFinished" },
+    ]
+
+    global.fetch = vi.fn().mockResolvedValue(jsonlResponse(events))
+
+    // Replaying the diffs yields {"results":[{...item...}]}
+    const result = await searchAppleDeveloperDocs("WWDC23")
+    expect(result.results).toEqual([
+      {
+        title: "Model your schema with SwiftData",
+        url: "https://developer.apple.com/videos/play/wwdc2023/10195",
+        description: "Learn how to use schema macros and migration plans with SwiftData.",
+        breadcrumbs: ["WWDC23"],
+        tags: ["Video", "eng"],
+        type: "video",
+      },
+    ])
+  })
+
+  it("omits the answer when the backend signals a failure", async () => {
+    const events = [
+      { kind: "quickSearch", response: { results: [] } },
+      { kind: "search", diff: { append: '{"results":[]}', removeLast: 0 } },
+      { kind: "ask", response: "askFailed" },
+      { kind: "askFinished" },
+    ]
+
+    global.fetch = vi.fn().mockResolvedValue(jsonlResponse(events))
+
+    const result = await searchAppleDeveloperDocs("anything")
+    expect(result.results).toEqual([])
+    expect(result.answer).toBeUndefined()
   })
 
   it("collapses 'en-*' locales to bare 'en' to match Apple's accepted target locales", async () => {
@@ -140,20 +180,14 @@ describe("searchAppleDeveloperDocs", () => {
         }) as Intl.DateTimeFormat,
     )
 
-    global.fetch = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ results: [] }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
-    )
+    global.fetch = vi.fn().mockResolvedValue(jsonlResponse([]))
 
     await searchAppleDeveloperDocs("SchemaMigrationPlan")
 
     const [, requestInit] = vi.mocked(global.fetch).mock.calls[0] ?? []
-    expect(JSON.parse(String(requestInit?.body))).toEqual({
-      text: "SchemaMigrationPlan",
-      targetResultLocale: "en",
-    })
+    expect(JSON.parse(String(requestInit?.body))).toEqual(
+      expect.objectContaining({ targetResultLocale: "en" }),
+    )
   })
 
   it("preserves language-region subtags for non-English locales", async () => {
@@ -164,20 +198,14 @@ describe("searchAppleDeveloperDocs", () => {
         }) as Intl.DateTimeFormat,
     )
 
-    global.fetch = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ results: [] }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
-    )
+    global.fetch = vi.fn().mockResolvedValue(jsonlResponse([]))
 
     await searchAppleDeveloperDocs("Foundation")
 
     const [, requestInit] = vi.mocked(global.fetch).mock.calls[0] ?? []
-    expect(JSON.parse(String(requestInit?.body))).toEqual({
-      text: "Foundation",
-      targetResultLocale: "ja-JP",
-    })
+    expect(JSON.parse(String(requestInit?.body))).toEqual(
+      expect.objectContaining({ targetResultLocale: "ja-JP" }),
+    )
   })
 
   it("maps Latin American Spanish to Apple's search locale token", async () => {
@@ -188,29 +216,18 @@ describe("searchAppleDeveloperDocs", () => {
         }) as Intl.DateTimeFormat,
     )
 
-    global.fetch = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ results: [] }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
-    )
+    global.fetch = vi.fn().mockResolvedValue(jsonlResponse([]))
 
     await searchAppleDeveloperDocs("Foundation")
 
     const [, requestInit] = vi.mocked(global.fetch).mock.calls[0] ?? []
-    expect(JSON.parse(String(requestInit?.body))).toEqual({
-      text: "Foundation",
-      targetResultLocale: "es-lamr",
-    })
+    expect(JSON.parse(String(requestInit?.body))).toEqual(
+      expect.objectContaining({ targetResultLocale: "es-lamr" }),
+    )
   })
 
   it("returns an empty result set when Apple search returns no matches", async () => {
-    global.fetch = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ results: [] }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
-    )
+    global.fetch = vi.fn().mockResolvedValue(jsonlResponse([]))
 
     const result = await searchAppleDeveloperDocs("no-such-symbol")
 
@@ -220,13 +237,16 @@ describe("searchAppleDeveloperDocs", () => {
     })
   })
 
-  it("returns an empty result set when the response omits the results array", async () => {
-    global.fetch = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ featuredResults: [] }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
-    )
+  it("returns an empty result set when every streamed item is malformed", async () => {
+    const events = [
+      { kind: "quickSearch", response: { results: [{ notMetadata: true }] } },
+      {
+        kind: "search",
+        diff: { append: '{"results":[{"excerpt":"","value":{}}]}', removeLast: 0 },
+      },
+    ]
+
+    global.fetch = vi.fn().mockResolvedValue(jsonlResponse(events))
 
     const result = await searchAppleDeveloperDocs("ambiguous-shape")
 
@@ -247,16 +267,16 @@ describe("searchAppleDeveloperDocs", () => {
     await expect(searchAppleDeveloperDocs("anything")).rejects.toThrow("Search request failed: 500")
   })
 
-  it("throws a clear error when Apple's backend returns malformed JSON", async () => {
+  it("throws a clear error when Apple's backend returns malformed JSONL", async () => {
     global.fetch = vi.fn().mockResolvedValue(
       new Response("not json", {
         status: 200,
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/jsonl" },
       }),
     )
 
     await expect(searchAppleDeveloperDocs("anything")).rejects.toThrow(
-      "Search response was not valid JSON",
+      "Search response was not valid JSONL",
     )
   })
 })
