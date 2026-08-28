@@ -45,6 +45,21 @@ const searchResultSchema = z.object({
   type: z.string().describe("Type of result (documentation, general, etc.)"),
 })
 
+const answerSourceSchema = z.object({
+  title: z.string().describe("Title of the cited documentation page"),
+  url: z.string().describe("Full URL to the cited documentation page"),
+})
+
+const answerParagraphSchema = z.object({
+  body: z.string().describe("Paragraph text of the AI answer"),
+  sources: z.array(answerSourceSchema).describe("Documentation sources cited for this paragraph"),
+})
+
+const answerSectionSchema = z.object({
+  title: z.string().optional().describe("Section title of the AI answer"),
+  paragraphs: z.array(answerParagraphSchema).describe("Paragraphs in this section"),
+})
+
 const readOnlyAnnotations = {
   readOnlyHint: true,
   destructiveHint: false,
@@ -56,13 +71,18 @@ export const TOOL_DEFINITIONS = {
   searchAppleDocumentation: {
     name: "searchAppleDocumentation",
     title: "Search Apple Documentation",
-    description: "Search Apple Developer documentation and return structured results",
+    description:
+      "Search Apple Developer documentation and return structured results with an AI-generated answer when available",
     inputSchema: {
       query: z.string().describe("Search query for Apple documentation"),
     },
     outputSchema: {
       query: z.string().describe("The search query that was executed"),
       results: z.array(searchResultSchema).describe("Array of search results"),
+      answer: z
+        .array(answerSectionSchema)
+        .optional()
+        .describe("AI-generated answer with cited documentation sources, when available"),
     },
     annotations: readOnlyAnnotations,
     http: { path: "/search", query: { q: "query" } },
@@ -140,6 +160,7 @@ export function createMcpServer(externalPolicyEnv: ExternalPolicyEnv = {}) {
             tags: result.tags,
             type: result.type,
           })),
+          answer: searchResponse.answer,
         }
 
         if (searchResponse.results.length === 0) {

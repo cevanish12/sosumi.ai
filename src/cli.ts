@@ -9,7 +9,7 @@ import {
   renderHIGTableOfContents,
 } from "./lib/hig"
 import { fetchJSONData, renderFromJSON } from "./lib/reference"
-import { searchAppleDeveloperDocs } from "./lib/search"
+import { type AnswerSection, searchAppleDeveloperDocs } from "./lib/search"
 import { generateAppleDocUrl, normalizeDocumentationPath } from "./lib/url"
 import { fetchVideoTranscriptMarkdown } from "./lib/video"
 
@@ -156,21 +156,55 @@ async function runSearch(query: string, json: boolean) {
     return
   }
 
+  // The AI answer IS the useful output — no raw stream, no result dump.
+  const answerText = searchResponse.answer ? formatAnswer(searchResponse.answer) : null
+  if (answerText) {
+    printTextOutput(answerText)
+    return
+  }
+
+  // No AI answer was generated for this query — fall back to a compact result list
   if (searchResponse.results.length === 0) {
     console.error(`No results found for "${trimmedQuery}"`)
     process.exitCode = 2
     return
   }
 
+  const topResults = searchResponse.results.slice(0, 10)
   const resultText =
-    `Found ${searchResponse.results.length} result(s) for "${trimmedQuery}":\n\n` +
-    searchResponse.results
+    `No AI answer available for "${trimmedQuery}". Top results:\n\n` +
+    topResults
       .map(
         (result, index) =>
           `${index + 1}. ${result.title}\n   ${result.url}\n   ${result.description || "No description"}`,
       )
-      .join("\n\n")
+      .join("\n\n") +
+    (searchResponse.results.length > 10
+      ? `\n\n...and ${searchResponse.results.length - 10} more (use --json for the full list)`
+      : "")
   printTextOutput(resultText)
+}
+
+function formatAnswer(answer: AnswerSection[]): string {
+  return answer
+    .map((section) => {
+      const heading = section.title ? `${section.title}\n` : ""
+      const body = section.paragraphs.map((paragraph) => paragraph.body).join("\n\n")
+      const seenSources = new Set<string>()
+      const sources = section.paragraphs
+        .flatMap((paragraph) => paragraph.sources)
+        .filter((source) => {
+          if (seenSources.has(source.url)) return false
+          seenSources.add(source.url)
+          return true
+        })
+        .map((source) => `- ${source.title}: ${source.url}`)
+
+      return [heading, body, ...(sources.length > 0 ? [`Sources:\n${sources.join("\n")}`] : [])]
+        .filter(Boolean)
+        .join("\n\n")
+    })
+    .join("\n\n")
 }
 
 export async function main(argv: string[] = process.argv.slice(2)) {
