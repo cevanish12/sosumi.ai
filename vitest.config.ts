@@ -1,7 +1,12 @@
 import { defineWorkersConfig } from "@cloudflare/vitest-pool-workers/config"
+import { defaultExclude } from "vitest/config"
 
 export default defineWorkersConfig({
   test: {
+    // CLI process tests (tests/cli*.test.ts) run in a plain Node pool via
+    // vitest.cli.config.ts; they spawn real processes and mock global fetch,
+    // which the Workers runtime cannot support.
+    exclude: [...defaultExclude, "tests/cli.test.ts", "tests/cli-errors.test.ts"],
     poolOptions: {
       workers: {
         wrangler: { configPath: "./wrangler.jsonc" },

@@ -1,4 +1,6 @@
-import { parseCliArgs, resolveFetchEndpoint } from "./lib/cli-endpoints"
+import packageJson from "../package.json"
+import { type CliParseResult, parseCliArgs, resolveFetchEndpoint } from "./lib/cli-endpoints"
+import { classifyError, type Operation, redactSensitive, SosumiError } from "./lib/errors"
 import { fetchExternalDocumentationMarkdown } from "./lib/external"
 import { NotFoundError } from "./lib/fetch"
 import {
@@ -19,12 +21,20 @@ function printUsage() {
   sosumi search <query> [--json]
   sosumi serve [wrangler-dev-args...]
 
+Options:
+  --version    Print the version and exit
+  --help       Print this help and exit
+
 Examples:
   npx @nshipster/sosumi fetch https://developer.apple.com/documentation/swift/array
   npx @nshipster/sosumi fetch /videos/play/wwdc2021/10133
   npx @nshipster/sosumi search "SwiftData"
   npx @nshipster/sosumi serve --port 8787
 `)
+}
+
+function printVersion() {
+  process.stdout.write(`sosumi ${packageJson.version}\n`)
 }
 
 function printTextOutput(text: string) {
@@ -36,7 +46,20 @@ function printJsonOutput(value: unknown) {
 }
 
 async function runFetch(input: string, json: boolean) {
-  const endpoint = resolveFetchEndpoint(input)
+  let endpoint: string
+  try {
+    endpoint = resolveFetchEndpoint(input)
+  } catch (error) {
+    // Invalid fetch input (unparseable URL, unsupported path, ...) is a usage
+    // error, not a request failure.
+    throw new SosumiError({
+      operation: "fetch",
+      kind: "usage",
+      message: error instanceof Error ? error.message : String(error),
+      cause: error,
+      input,
+    })
+  }
 
   if (endpoint.startsWith("/documentation/")) {
     const documentationPath = endpoint.replace(/^\/documentation\//, "")
@@ -145,13 +168,16 @@ async function resolveHigPathForFetch(higPath: string): Promise<string> {
 async function runSearch(query: string, json: boolean) {
   const trimmedQuery = query.trim()
   if (!trimmedQuery) {
-    console.error("Search query cannot be empty")
-    process.exitCode = 1
-    return
+    throw new SosumiError({
+      operation: "search",
+      kind: "usage",
+      message: "Search query cannot be empty",
+    })
   }
 
   const searchResponse = await searchAppleDeveloperDocs(trimmedQuery)
   if (json) {
+    // Always emit exactly one JSON value — even for an empty result set.
     printJsonOutput(searchResponse)
     return
   }
@@ -165,8 +191,7 @@ async function runSearch(query: string, json: boolean) {
 
   // No AI answer was generated for this query — fall back to a compact result list
   if (searchResponse.results.length === 0) {
-    console.error(`No results found for "${trimmedQuery}"`)
-    process.exitCode = 2
+    printTextOutput("No results found.\n")
     return
   }
 
@@ -207,42 +232,135 @@ function formatAnswer(answer: AnswerSection[]): string {
     .join("\n\n")
 }
 
+function humanErrorLine(error: SosumiError): string {
+  if (error.kind === "usage") {
+    return `sosumi: ${redactSensitive(error.message)}`
+  }
+
+  const target = error.url ?? error.input
+  const targetPart = target ? ` for ${redactSensitive(target)}` : ""
+  const statusPart = error.status != null ? ` (HTTP ${error.status})` : ""
+  const excerptPart = error.excerpt ? ` — ${redactSensitive(error.excerpt)}` : ""
+  return `sosumi: ${error.operation} failed [${error.kind}]${targetPart}: ${redactSensitive(error.message)}${statusPart}${excerptPart}`
+}
+
+function jsonErrorPayload(error: SosumiError): unknown {
+  return {
+    error: {
+      operation: error.operation,
+      kind: error.kind,
+      message: error.message,
+      input: error.input != null ? redactSensitive(error.input) : null,
+      url: error.url != null ? redactSensitive(error.url) : null,
+      status: error.status,
+      cause:
+        error.cause instanceof Error
+          ? redactSensitive(error.cause.message)
+          : error.cause != null
+            ? String(error.cause)
+            : null,
+      ...(error.excerpt ? { excerpt: redactSensitive(error.excerpt) } : {}),
+    },
+  }
+}
+
+function reportError(
+  error: unknown,
+  operation: Operation,
+  json: boolean,
+  context: { url?: string | null; input?: string | null } = {},
+) {
+  const sosumiError =
+    error instanceof SosumiError ? error : classifyError(error, operation, context)
+
+  if (json) {
+    // Structured errors go to stderr; stdout stays empty so consumers never
+    // mistake an error payload for a successful result.
+    process.stderr.write(`${JSON.stringify(jsonErrorPayload(sosumiError), null, 2)}\n`)
+  } else {
+    process.stderr.write(`${humanErrorLine(sosumiError)}\n`)
+  }
+
+  process.exitCode = sosumiError.kind === "usage" ? 2 : 1
+}
+
 export async function main(argv: string[] = process.argv.slice(2)) {
-  const { help, flags, positionals } = parseCliArgs(argv)
-  if (help) {
+  let parsed: CliParseResult
+  try {
+    parsed = parseCliArgs(argv)
+  } catch (error) {
+    reportError(
+      new SosumiError({
+        operation: "cli",
+        kind: "usage",
+        message: error instanceof Error ? error.message : String(error),
+        cause: error,
+      }),
+      "cli",
+      false,
+    )
+    return
+  }
+
+  if (parsed.help) {
     printUsage()
     return
   }
 
-  if (positionals.length < 2) {
+  if (parsed.version) {
+    printVersion()
+    return
+  }
+
+  if (parsed.positionals.length < 2) {
     printUsage()
     process.exitCode = 1
     return
   }
 
-  const [command, ...rest] = positionals
+  const [command, ...rest] = parsed.positionals
   const payload = rest.join(" ")
 
-  if (command === "fetch") {
-    await runFetch(payload, flags.json)
-    return
-  }
+  try {
+    if (command === "fetch") {
+      await runFetch(payload, parsed.flags.json)
+      return
+    }
 
-  if (command === "search") {
-    await runSearch(payload, flags.json)
-    return
-  }
+    if (command === "search") {
+      await runSearch(payload, parsed.flags.json)
+      return
+    }
 
-  // "serve" is still handled by bin wrapper to keep wrangler process behavior.
-  if (command === "serve") {
-    return
-  }
+    // "serve" is still handled by bin wrapper to keep wrangler process behavior.
+    if (command === "serve") {
+      return
+    }
 
-  throw new Error(`Unknown command: ${command}`)
+    throw new SosumiError({
+      operation: "cli",
+      kind: "usage",
+      message: `Unknown command: ${command}`,
+    })
+  } catch (error) {
+    const operation: Operation =
+      command === "fetch" ? "fetch" : command === "search" ? "search" : "cli"
+    reportError(error, operation, parsed.flags.json, { input: payload })
+  }
 }
 
-main().catch((error) => {
-  const message = error instanceof Error ? error.message : String(error)
-  console.error(`sosumi: ${message}`)
-  process.exit(1)
-})
+function isMainModule(): boolean {
+  const entry = process.argv[1]
+  if (!entry) {
+    return false
+  }
+  const entryFile = entry.split(/[\\/]/).pop()
+  const moduleFile = import.meta.url.split(/[\\/]/).pop()?.split("?")[0]
+  return Boolean(entryFile && moduleFile && entryFile === moduleFile)
+}
+
+if (isMainModule()) {
+  main().catch((error) => {
+    reportError(error, "cli", false)
+  })
+}

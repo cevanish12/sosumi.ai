@@ -2,6 +2,7 @@
  * Apple Developer Reference documentation fetching functionality
  */
 
+import { HttpError, readResponseExcerpt } from "../errors"
 import { getRandomUserAgent, NotFoundError } from "../fetch"
 import { normalizeDocumentationPath } from "../url"
 import type { AppleDocJSON } from "./types"
@@ -41,11 +42,14 @@ export async function fetchJSONData(path: string): Promise<AppleDocJSON> {
   })
 
   if (!response.ok) {
-    console.error(`Failed to fetch JSON: ${response.status} ${response.statusText}`)
     if (response.status === 404) {
       throw new NotFoundError(`Apple documentation page not found at ${jsonUrl}`)
     }
-    throw new Error(`Failed to fetch JSON: ${response.status} ${response.statusText}`)
+    throw new HttpError(
+      response.status,
+      `Failed to fetch JSON: ${response.status} ${response.statusText}`,
+      { url: jsonUrl, excerpt: await readResponseExcerpt(response) },
+    )
   }
 
   const data = (await response.json()) as AppleDocJSON

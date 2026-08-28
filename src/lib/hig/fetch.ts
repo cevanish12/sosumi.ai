@@ -2,6 +2,7 @@
  * Human Interface Guidelines (HIG) fetching functionality
  */
 
+import { HttpError, readResponseExcerpt } from "../errors"
 import { getRandomUserAgent, NotFoundError } from "../fetch"
 import type { HIGPageJSON, HIGTableOfContents } from "./types"
 
@@ -35,11 +36,14 @@ export async function fetchHIGTableOfContents(): Promise<HIGTableOfContents> {
   })
 
   if (!response.ok) {
-    console.error(`Failed to fetch HIG ToC: ${response.status} ${response.statusText}`)
     if (response.status === 404) {
       throw new NotFoundError(`HIG table of contents not found at ${tocUrl}`)
     }
-    throw new Error(`Failed to fetch HIG ToC: ${response.status} ${response.statusText}`)
+    throw new HttpError(
+      response.status,
+      `Failed to fetch HIG ToC: ${response.status} ${response.statusText}`,
+      { url: tocUrl, excerpt: await readResponseExcerpt(response) },
+    )
   }
 
   const data = (await response.json()) as HIGTableOfContents
@@ -70,11 +74,14 @@ export async function fetchHIGPageData(path: string): Promise<HIGPageJSON> {
   })
 
   if (!response.ok) {
-    console.error(`Failed to fetch HIG page: ${response.status} ${response.statusText}`)
     if (response.status === 404) {
       throw new NotFoundError(`HIG page not found at ${jsonUrl}`)
     }
-    throw new Error(`Failed to fetch HIG page: ${response.status} ${response.statusText}`)
+    throw new HttpError(
+      response.status,
+      `Failed to fetch HIG page: ${response.status} ${response.statusText}`,
+      { url: jsonUrl, excerpt: await readResponseExcerpt(response) },
+    )
   }
 
   const data = (await response.json()) as HIGPageJSON

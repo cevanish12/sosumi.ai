@@ -1,3 +1,4 @@
+import { HttpError, readResponseExcerpt } from "../errors"
 import { renderFromJSON } from "../reference"
 import type { AppleDocJSON } from "../types"
 import { webBotAuthHeaders } from "../webbotauth"
@@ -63,7 +64,11 @@ export async function fetchExternalDocCJSON(
       )
     }
 
-    throw new Error(`Failed to fetch external DocC JSON: ${response.status} ${response.statusText}`)
+    throw new HttpError(
+      response.status,
+      `Failed to fetch external DocC JSON: ${response.status} ${response.statusText}`,
+      { url: jsonUrl.toString(), excerpt: await readResponseExcerpt(response) },
+    )
   }
 
   return (await response.json()) as AppleDocJSON

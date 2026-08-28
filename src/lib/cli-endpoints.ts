@@ -4,6 +4,7 @@ const VIDEO_PATH_RE = /^\/videos\/play\/([a-z0-9-]+)\/(\d+)\/?$/i
 
 export interface CliParseResult {
   help: boolean
+  version: boolean
   flags: {
     json: boolean
   }
@@ -12,6 +13,8 @@ export interface CliParseResult {
 
 export function parseCliArgs(argv: string[]): CliParseResult {
   const flags = { json: false }
+  const help = false
+  let version = false
   const positionals: string[] = []
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -20,11 +23,15 @@ export function parseCliArgs(argv: string[]): CliParseResult {
       flags.json = true
       continue
     }
+    if (arg === "--version" || arg === "-v") {
+      version = true
+      continue
+    }
     if (arg === "--base-url") {
       throw new Error("--base-url is no longer supported. CLI runs using local src logic.")
     }
     if (arg === "-h" || arg === "--help") {
-      return { help: true, flags, positionals: [] }
+      return { help: true, version: false, flags, positionals: [] }
     }
     if (arg.startsWith("--")) {
       throw new Error(`Unknown option: ${arg}`)
@@ -32,7 +39,7 @@ export function parseCliArgs(argv: string[]): CliParseResult {
     positionals.push(arg)
   }
 
-  return { help: false, flags, positionals }
+  return { help, version, flags, positionals }
 }
 
 function normalizeHigPath(pathname: string): string {

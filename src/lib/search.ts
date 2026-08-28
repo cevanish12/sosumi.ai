@@ -1,3 +1,4 @@
+import { HttpError, readResponseExcerpt, SosumiError } from "./errors"
 import { getRandomUserAgent } from "./fetch"
 
 export interface SearchResult {
@@ -76,7 +77,19 @@ interface ReconstructedAnswers {
 
 export async function searchAppleDeveloperDocs(query: string): Promise<SearchResponse> {
   const { rawResults, answer } = await queryAppleDeveloperDocsViaService(query)
-  return { query, results: extractSearchResults(rawResults), answer }
+  const results = extractSearchResults(rawResults)
+  if (rawResults.length > 0 && results.length === 0) {
+    // Every item was discarded by the parser: the response shape likely
+    // changed. Surface it instead of reporting a false "no results".
+    throw new SosumiError({
+      operation: "search",
+      kind: "processing",
+      message: `None of the ${rawResults.length} search result(s) could be parsed`,
+      url: APPLE_SEARCH_SERVICE_URL,
+      input: query,
+    })
+  }
+  return { query, results, answer }
 }
 
 async function queryAppleDeveloperDocsViaService(query: string): Promise<ReconstructedAnswers> {
@@ -89,11 +102,16 @@ async function queryAppleDeveloperDocsViaService(query: string): Promise<Reconst
   }
 
   if (!response.ok) {
-    throw new Error(`Search request failed: ${response.status}`)
+    // Preserve the historical message; classifyError maps HttpError to the
+    // "http" kind with the status and a bounded response excerpt.
+    throw new HttpError(response.status, `Search request failed: ${response.status}`, {
+      url: APPLE_SEARCH_SERVICE_URL,
+      excerpt: await readResponseExcerpt(response),
+    })
   }
 
   const rawText = await response.text()
-  return parseQueryStream(rawText)
+  return parseQueryStream(rawText, query)
 }
 
 function postQuery(query: string, includedResponses: string[]): Promise<Response> {
@@ -115,8 +133,8 @@ function postQuery(query: string, includedResponses: string[]): Promise<Response
   })
 }
 
-function parseQueryStream(rawText: string): ReconstructedAnswers {
-  const events = splitJsonl(rawText)
+function parseQueryStream(rawText: string, query: string): ReconstructedAnswers {
+  const events = splitJsonl(rawText, query)
   const quickSearchItems: unknown[] = []
   const searchItems: unknown[] = []
   let searchBuffer = ""
@@ -170,7 +188,7 @@ function parseQueryStream(rawText: string): ReconstructedAnswers {
   return { rawResults, answer }
 }
 
-function splitJsonl(rawText: string): StreamEvent[] {
+function splitJsonl(rawText: string, query: string): StreamEvent[] {
   const events: StreamEvent[] = []
   for (const line of rawText.split("\n")) {
     const trimmed = line.trim()
@@ -181,7 +199,15 @@ function splitJsonl(rawText: string): StreamEvent[] {
     }
   }
   if (rawText.trim().length > 0 && events.length === 0) {
-    throw new Error("Search response was not valid JSONL")
+    // A non-empty body that yields zero parseable JSONL events is a malformed
+    // payload, not a successful zero-result search.
+    throw new SosumiError({
+      operation: "search",
+      kind: "decode",
+      message: "Search response was not valid JSONL",
+      url: APPLE_SEARCH_SERVICE_URL,
+      input: query,
+    })
   }
   return events
 }

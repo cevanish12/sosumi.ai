@@ -61,6 +61,7 @@ describe("CLI endpoint mapping", () => {
     it("parses fetch command and json flag", () => {
       expect(parseCliArgs(["fetch", "swift/array", "--json"])).toEqual({
         help: false,
+        version: false,
         flags: {
           json: true,
         },
@@ -70,6 +71,12 @@ describe("CLI endpoint mapping", () => {
 
     it("returns help mode", () => {
       expect(parseCliArgs(["--help"]).help).toBe(true)
+    })
+
+    it("returns version mode for --version and -v", () => {
+      expect(parseCliArgs(["--version"]).version).toBe(true)
+      expect(parseCliArgs(["-v"]).version).toBe(true)
+      expect(parseCliArgs(["search", "swift", "--version"]).version).toBe(true)
     })
 
     it("rejects deprecated --base-url option", () => {

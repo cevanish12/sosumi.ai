@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { HttpError } from "../src/lib/errors"
 import { searchAppleDeveloperDocs } from "../src/lib/search"
 
 const QUERY_URL = "https://devintserv.msc.sbz.apple.com/api/v1/query"
@@ -237,9 +238,9 @@ describe("searchAppleDeveloperDocs", () => {
     })
   })
 
-  it("returns an empty result set when every streamed item is malformed", async () => {
+  it("rejects with a processing error when every streamed result fails to parse", async () => {
     const events = [
-      { kind: "quickSearch", response: { results: [{ notMetadata: true }] } },
+      { kind: "quickSearch", response: { results: [] } },
       {
         kind: "search",
         diff: { append: '{"results":[{"excerpt":"","value":{}}]}', removeLast: 0 },
@@ -248,12 +249,11 @@ describe("searchAppleDeveloperDocs", () => {
 
     global.fetch = vi.fn().mockResolvedValue(jsonlResponse(events))
 
-    const result = await searchAppleDeveloperDocs("ambiguous-shape")
-
-    expect(result).toEqual({
-      query: "ambiguous-shape",
-      results: [],
-    })
+    // Every item was discarded by the parser: the response shape likely
+    // changed. Surface it instead of reporting a false "no results".
+    await expect(searchAppleDeveloperDocs("ambiguous-shape")).rejects.toThrow(
+      "None of the 1 search result(s) could be parsed",
+    )
   })
 
   it("degrades to results-only when the ask channel is gated (403)", async () => {
@@ -300,13 +300,19 @@ describe("searchAppleDeveloperDocs", () => {
 
   it("throws a clear error when Apple's backend returns a non-2xx status", async () => {
     global.fetch = vi.fn().mockResolvedValue(
-      new Response("", {
+      new Response("upstream exploded", {
         status: 500,
         headers: { "Content-Type": "text/plain" },
       }),
     )
 
-    await expect(searchAppleDeveloperDocs("anything")).rejects.toThrow("Search request failed: 500")
+    const error = await searchAppleDeveloperDocs("anything").catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(HttpError)
+    const httpError = error as HttpError
+    expect(httpError.message).toBe("Search request failed: 500")
+    expect(httpError.status).toBe(500)
+    expect(httpError.excerpt).toBe("upstream exploded")
+    expect(httpError.url).toBe(QUERY_URL)
   })
 
   it("throws a clear error when Apple's backend returns malformed JSONL", async () => {
