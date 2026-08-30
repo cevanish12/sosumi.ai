@@ -1,3 +1,4 @@
+import { HttpError, readResponseExcerpt } from "../errors"
 import { getRandomUserAgent } from "../fetch"
 
 export class TranscriptNotFoundError extends Error {}
@@ -44,7 +45,11 @@ export async function fetchVideoTranscriptHtml(sourceUrl: string): Promise<strin
     if (response.status === 404) {
       throw new TranscriptNotFoundError("Video not found.")
     }
-    throw new Error(`Failed to fetch video page: ${response.status} ${response.statusText}`)
+    throw new HttpError(
+      response.status,
+      `Failed to fetch video page: ${response.status} ${response.statusText}`,
+      { url: sourceUrl, excerpt: await readResponseExcerpt(response) },
+    )
   }
 
   return response.text()
